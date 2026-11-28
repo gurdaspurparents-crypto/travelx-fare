@@ -29,9 +29,62 @@ function cleanupExpiredPastFares() {
   }
 }
 
-// Auto-clean expired fares on module load
+/**
+ * Normalizes all existing fares in the database to canonical uppercase airport (IATA)
+ * and airline codes (e.g. 'CHANDIGARH' -> 'IXC', 'Amritsar' -> 'ATQ', 'Dubai' -> 'DXB', 'IndiGo' -> '6E').
+ * Also deduplicates identical active records for the same vendor+airline+route+date+cabin.
+ */
+function normalizeAllDatabaseFares() {
+  try {
+    const allFares = db.prepare('SELECT id, origin, destination, airline_code, flight_number FROM fares').all();
+    if (!allFares || allFares.length === 0) return;
+
+    const updateStmt = db.prepare(`
+      UPDATE fares 
+      SET origin = ?, destination = ?, airline_code = ? 
+      WHERE id = ?
+    `);
+
+    let updatedCount = 0;
+    const normalizeTx = db.transaction((rows) => {
+      for (const row of rows) {
+        const cleanOrig = extractCleanAirportCode(row.origin || '') || String(row.origin || '').trim().toUpperCase();
+        const cleanDest = extractCleanAirportCode(row.destination || '') || String(row.destination || '').trim().toUpperCase();
+        const cleanAir = normalizeAirlineCode(row.airline_code, row.flight_number, 'AI').toUpperCase();
+
+        if (row.origin !== cleanOrig || row.destination !== cleanDest || row.airline_code !== cleanAir) {
+          updateStmt.run(cleanOrig, cleanDest, cleanAir, row.id);
+          updatedCount++;
+        }
+      }
+
+      // Deduplicate active fares for same vendor + airline + sector + date + cabin, keeping newest id
+      try {
+        db.prepare(`
+          DELETE FROM fares 
+          WHERE id NOT IN (
+            SELECT MAX(id) 
+            FROM fares 
+            GROUP BY vendor_id, airline_code, origin, destination, travel_date, UPPER(COALESCE(cabin, 'ECONOMY'))
+          )
+        `).run();
+      } catch (_) {}
+    });
+
+    normalizeTx(allFares);
+    if (updatedCount > 0) {
+      console.log(`[DB Migration] Normalized ${updatedCount} existing fares in database to canonical airport/airline codes and deduplicated.`);
+      safeInvalidateFaresCache();
+    }
+  } catch (err) {
+    console.error('[DB Migration] Error normalizing fares in database:', err.message);
+  }
+}
+
+// Auto-clean expired fares and normalize database on module load
 try {
   cleanupExpiredPastFares();
+  normalizeAllDatabaseFares();
 } catch (_) {}
 
 const STMT_GET_EXISTING_FARE = db.prepare(`
@@ -149,6 +202,10 @@ function saveOrUpdateFareRecord(data, options = {}) {
     } catch (_) {}
   }
 
+  // Normalize origin and destination to canonical 3-letter IATA code
+  const cleanOrigin = extractCleanAirportCode(origin) || String(origin || '').trim().toUpperCase();
+  const cleanDest = extractCleanAirportCode(destination) || String(destination || '').trim().toUpperCase();
+
   // Normalize travel_date to ISO YYYY-MM-DD format (enforcing defaultYear >= 2026)
   const currentYear = new Date().getFullYear();
   const cleanTravelDate = parseDateString(travel_date, currentYear) || String(travel_date).trim();
@@ -157,8 +214,8 @@ function saveOrUpdateFareRecord(data, options = {}) {
   const vendorAdj = evaluateVendorAdjustment({
     vendor_id: effectiveVendorId,
     airline_code: effectiveAirline,
-    origin,
-    destination,
+    origin: cleanOrigin,
+    destination: cleanDest,
     net_fare: numFare
   });
   const effectiveFare = vendorAdj.adjustedFare;
@@ -167,7 +224,7 @@ function saveOrUpdateFareRecord(data, options = {}) {
     : remarks;
 
   // Calculate margin and publish fare
-  const marginCalc = calculateMargin(effectiveFare, effectiveAirline, origin, destination, custom_margin);
+  const marginCalc = calculateMargin(effectiveFare, effectiveAirline, cleanOrigin, cleanDest, custom_margin);
 
   // Auto-normalize flight number and resolve flight timings if missing or blank
   const cleanFlightNumber = flightScheduleService.normalizeFlightNumber(flight_number, effectiveAirline);
@@ -175,7 +232,7 @@ function saveOrUpdateFareRecord(data, options = {}) {
   let effectiveArrTime = arrival_time;
 
   if (!effectiveDepTime || !effectiveArrTime) {
-    const timing = flightScheduleService.resolveFlightTiming(cleanFlightNumber, origin, destination, cleanTravelDate);
+    const timing = flightScheduleService.resolveFlightTiming(cleanFlightNumber, cleanOrigin, cleanDest, cleanTravelDate);
     if (timing) {
       if (!effectiveDepTime && timing.departure_time) effectiveDepTime = timing.departure_time;
       if (!effectiveArrTime && timing.arrival_time) effectiveArrTime = timing.arrival_time;
@@ -186,8 +243,8 @@ function saveOrUpdateFareRecord(data, options = {}) {
   const existing = STMT_GET_EXISTING_FARE.get(
     effectiveVendorId,
     effectiveAirline.toUpperCase(),
-    origin.toUpperCase(),
-    destination.toUpperCase(),
+    cleanOrigin,
+    cleanDest,
     cleanTravelDate,
     String(cabin || 'ECONOMY').trim().toUpperCase()
   );
@@ -221,8 +278,8 @@ function saveOrUpdateFareRecord(data, options = {}) {
       existing.id,
       effectiveVendorId,
       effectiveAirline,
-      origin.toUpperCase(),
-      destination.toUpperCase(),
+      cleanOrigin,
+      cleanDest,
       cleanTravelDate,
       cleanFlightNumber,
       existing.net_fare,
@@ -261,8 +318,8 @@ function saveOrUpdateFareRecord(data, options = {}) {
   const result = STMT_INSERT_FARE.run(
     effectiveVendorId,
     effectiveAirline,
-    origin.toUpperCase(),
-    destination.toUpperCase(),
+    cleanOrigin,
+    cleanDest,
     cleanTravelDate,
     cleanFlightNumber,
     effectiveDepTime,
@@ -598,33 +655,43 @@ function deletePreviousSectorFares(vendorId, sectors = [], options = {}) {
     }
   }
 
-  const existingStmt = db.prepare(`
+  if (sectorList.length === 0) return 0;
+
+  // Fetch all active fares for this vendor to match robustly in-memory
+  const allVendorFares = db.prepare(`
     SELECT id, travel_date, net_fare, airline_code, origin, destination, flight_number
     FROM fares
     WHERE vendor_id = ?
-      AND (
-        (UPPER(origin) = ? AND UPPER(destination) = ?)
-        OR (UPPER(origin) = 'MIL' AND ? = 'MXP' AND UPPER(destination) = ?)
-        OR (UPPER(origin) = 'FCO' AND ? = 'ROM' AND UPPER(destination) = ?)
-        OR (UPPER(destination) = 'MIL' AND ? = 'MXP' AND UPPER(origin) = ?)
-        OR (UPPER(destination) = 'FCO' AND ? = 'ROM' AND UPPER(origin) = ?)
-      )
-  `);
+  `).all(effectiveVendorId);
+
+  const deletedIds = new Set();
 
   for (const sec of sectorList) {
-    const existingFares = existingStmt.all(
-      effectiveVendorId,
-      sec.origin, sec.destination,
-      sec.origin, sec.destination,
-      sec.origin, sec.destination,
-      sec.destination, sec.origin,
-      sec.destination, sec.origin
-    );
+    for (const ef of allVendorFares) {
+      if (deletedIds.has(ef.id)) continue;
 
-    for (const ef of existingFares) {
+      const efOrig = extractCleanAirportCode(ef.origin || '');
+      const efDest = extractCleanAirportCode(ef.destination || '');
+
+      const origMatch = (efOrig === sec.origin) ||
+        (efOrig === 'MIL' && sec.origin === 'MXP') ||
+        (efOrig === 'MXP' && sec.origin === 'MIL') ||
+        (efOrig === 'FCO' && sec.origin === 'ROM') ||
+        (efOrig === 'ROM' && sec.origin === 'FCO');
+
+      const destMatch = (efDest === sec.destination) ||
+        (efDest === 'MIL' && sec.destination === 'MXP') ||
+        (efDest === 'MXP' && sec.destination === 'MIL') ||
+        (efDest === 'FCO' && sec.destination === 'ROM') ||
+        (efDest === 'ROM' && sec.destination === 'FCO');
+
+      if (!origMatch || !destMatch) continue;
+
+      // Airline match: only clear the updated airline, leaving other airlines untouched
       if (sec.airline_code && !matchAirline(ef.airline_code, ef.flight_number, sec.airline_code)) {
         continue;
       }
+
       try {
         historyStmt.run(
           ef.id,
@@ -638,12 +705,15 @@ function deletePreviousSectorFares(vendorId, sectors = [], options = {}) {
           -ef.net_fare
         );
       } catch (_) {}
+
       deleteStmt.run(ef.id);
+      deletedIds.add(ef.id);
       totalDeleted++;
     }
   }
 
   if (totalDeleted > 0) {
+    console.log(`[deletePreviousSectorFares] Deleted ${totalDeleted} previous fares for vendor ${effectiveVendorId}`);
     safeInvalidateFaresCache();
   }
   return totalDeleted;
@@ -750,30 +820,35 @@ function runVendorInventorySync(vendor_id, fares, replace_mode = 'sector') {
       sectorMap.get(key).dates.add(cleanDate);
     }
 
-    const existingStmt = db.prepare(`
+    const allVendorFares = db.prepare(`
       SELECT id, travel_date, net_fare, airline_code, origin, destination, flight_number, cabin
       FROM fares
       WHERE vendor_id = ?
-        AND (
-          (UPPER(origin) = ? AND UPPER(destination) = ?)
-          OR (UPPER(origin) = 'MIL' AND ? = 'MXP' AND UPPER(destination) = ?)
-          OR (UPPER(origin) = 'FCO' AND ? = 'ROM' AND UPPER(destination) = ?)
-          OR (UPPER(destination) = 'MIL' AND ? = 'MXP' AND UPPER(origin) = ?)
-          OR (UPPER(destination) = 'FCO' AND ? = 'ROM' AND UPPER(origin) = ?)
-        )
-    `);
+    `).all(effectiveVendorId);
+
+    const deletedIds = new Set();
 
     for (const sec of sectorMap.values()) {
-      const existingFares = existingStmt.all(
-        effectiveVendorId,
-        sec.origin, sec.destination,
-        sec.origin, sec.destination,
-        sec.origin, sec.destination,
-        sec.destination, sec.origin,
-        sec.destination, sec.origin
-      );
+      for (const ef of allVendorFares) {
+        if (deletedIds.has(ef.id)) continue;
 
-      for (const ef of existingFares) {
+        const efOrig = extractCleanAirportCode(ef.origin || '');
+        const efDest = extractCleanAirportCode(ef.destination || '');
+
+        const origMatch = (efOrig === sec.origin) ||
+          (efOrig === 'MIL' && sec.origin === 'MXP') ||
+          (efOrig === 'MXP' && sec.origin === 'MIL') ||
+          (efOrig === 'FCO' && sec.origin === 'ROM') ||
+          (efOrig === 'ROM' && sec.origin === 'FCO');
+
+        const destMatch = (efDest === sec.destination) ||
+          (efDest === 'MIL' && sec.destination === 'MXP') ||
+          (efDest === 'MXP' && sec.destination === 'MIL') ||
+          (efDest === 'FCO' && sec.destination === 'ROM') ||
+          (efDest === 'ROM' && sec.destination === 'FCO');
+
+        if (!origMatch || !destMatch) continue;
+
         // Enforce strict airline matching so other airlines on same sector remain completely untouched
         if (!matchAirline(ef.airline_code, ef.flight_number, sec.airline_code)) {
           continue;
@@ -797,6 +872,7 @@ function runVendorInventorySync(vendor_id, fares, replace_mode = 'sector') {
             console.warn('Could not record delete history:', hErr.message);
           }
           deleteStmt.run(ef.id);
+          deletedIds.add(ef.id);
           deletedRecords.push(ef);
         }
       }

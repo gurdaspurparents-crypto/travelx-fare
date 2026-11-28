@@ -213,6 +213,25 @@ export const api = {
       }
     }
 
+    // Upfront: wipe previous rate list for this vendor in the updated sector(s) + airline(s)
+    let prepDeletedCount = 0;
+    if (replace_missing_dates && uniqueSectors.length > 0) {
+      if (onProgress) {
+        onProgress({
+          phase: 'prepare',
+          label: 'Purani rate list clear ho rahi hai…'
+        });
+      }
+      try {
+        const prepRes = await api.prepareVendorSectors(vendor_id, uniqueSectors);
+        if (prepRes?.success) {
+          prepDeletedCount = prepRes.deleted_count || 0;
+        }
+      } catch (prepErr) {
+        console.warn('Prepare vendor sectors failed, continuing with save:', prepErr);
+      }
+    }
+
     const postRows = (rows) =>
       safeFetch('/api/fares/bulk-save', {
         method: 'POST',
@@ -285,10 +304,10 @@ export const api = {
       savedRows += chunk.length;
     }
 
-    // Automatically synchronize vendor inventory to prune old/absent dates for updated sectors
+    // Automatically synchronize vendor inventory as secondary check if prep was skipped or returned 0
     let deletedCount = 0;
     let deletedDates = [];
-    if (replace_missing_dates && savedTotal > 0) {
+    if (replace_missing_dates && savedTotal > 0 && prepDeletedCount === 0) {
       if (onProgress) {
         onProgress({
           phase: 'sync',
@@ -314,7 +333,7 @@ export const api = {
       }
     }
 
-    const totalDel = deletedCount || 0;
+    const totalDel = prepDeletedCount || deletedCount || 0;
     return {
       success: savedTotal > 0,
       saved_count: savedTotal,
@@ -323,7 +342,7 @@ export const api = {
       deleted_count: totalDel,
       deleted_dates: deletedDates,
       replace_missing_dates,
-      message: `Saved ${savedTotal} fares${totalDel > 0 ? ` (${totalDel} sold-out dates removed)` : ''}`
+      message: `Saved ${savedTotal} fares${totalDel > 0 ? ` (${totalDel} previous/sold-out dates removed)` : ''}`
     };
   },
 
