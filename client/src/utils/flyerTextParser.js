@@ -44,7 +44,14 @@ const AIRLINE_CODES = [
 
 function isoDate(year, monthIndex, day) {
   if (monthIndex == null || day < 1 || day > 31) return null;
-  const dt = new Date(year, monthIndex, day);
+  let y = year;
+  const now = new Date();
+  const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const cand = new Date(y, monthIndex, day);
+  if ((todayMid - cand) / 86400000 > 60) {
+    y += 1;
+  }
+  const dt = new Date(y, monthIndex, day);
   if (dt.getMonth() !== monthIndex || dt.getDate() !== day) return null;
   const mm = String(dt.getMonth() + 1).padStart(2, '0');
   const dd = String(dt.getDate()).padStart(2, '0');
@@ -57,14 +64,20 @@ function monthIndex(token) {
 }
 
 function expandRange(startDay, startMonth, endDay, endMonth, year) {
-  const start = new Date(year, startMonth, startDay);
-  let end = new Date(year, endMonth, endDay);
-  if (end < start) end = new Date(year + 1, endMonth, endDay);
+  if (startMonth == null || endMonth == null) return [];
+  const startIso = isoDate(year, startMonth, startDay);
+  if (!startIso) return [];
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const start = new Date(sy, sm - 1, sd);
+  let end = new Date(sy, endMonth, endDay);
+  if (end < start) end = new Date(sy + 1, endMonth, endDay);
   const out = [];
-  for (let d = new Date(start); d <= end && out.length < 62; d.setDate(d.getDate() + 1)) {
-    out.push(isoDate(d.getFullYear(), d.getMonth(), d.getDate()));
+  for (let d = new Date(start); d <= end && out.length < 90; d.setDate(d.getDate() + 1)) {
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    out.push(`${d.getFullYear()}-${mm}-${dd}`);
   }
-  return out.filter(Boolean);
+  return out;
 }
 
 function pickFare(line) {
@@ -145,6 +158,19 @@ export function parseFlyerText(raw, defaults = {}) {
     }
 
     if (!fare) continue;
+
+    // Hyphenated discrete day list e.g. "03-05-06-10-12-13 DEC" or "07-08-09-10 DEC"
+    const hyphenList = line.match(/\b(\d{1,2}(?:\s*-\s*\d{1,2}){2,})\s*([a-z]{3,9})/i);
+    if (hyphenList) {
+      const mIdx = monthIndex(hyphenList[2]);
+      if (mIdx !== null) {
+        for (const dStr of hyphenList[1].split(/\s*-\s*/)) {
+          const date = isoDate(year, mIdx, Number(dStr));
+          if (date) pushRecord(records, seen, base, date, fare);
+        }
+        continue;
+      }
+    }
 
     const range = line.match(/(\d{1,2})\s+([a-z]{3,9})\s+(?:to|till|-)\s+(\d{1,2})\s+([a-z]{3,9})/i);
     if (range) {

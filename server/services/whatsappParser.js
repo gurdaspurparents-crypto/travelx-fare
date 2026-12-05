@@ -233,6 +233,24 @@ function isKnownOrDbAirline(code) {
 }
 
 /**
+ * If a parsed date without an explicit 4-digit year lands >60 days in the past
+ * (e.g. "05 JAN" scanned in December 2026), roll it forward to next year.
+ */
+function rollYearIfStaleNoExplicitYear(year, monthPadded, dayPadded, hasExplicitYear) {
+  let y = Number(year);
+  if (!hasExplicitYear) {
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const cand = new Date(y, Number(monthPadded) - 1, Number(dayPadded));
+    const diffDays = (todayMidnight - cand) / 86400000;
+    if (diffDays > 60) {
+      y += 1;
+    }
+  }
+  return `${y}-${monthPadded}-${dayPadded}`;
+}
+
+/**
  * Standardize date string into YYYY-MM-DD format
  * Supports:
  * - "15 Sep", "15-Sep", "15SEP", "15 September"
@@ -254,16 +272,22 @@ function parseDateString(rawDate, defaultYear = new Date().getFullYear()) {
   if (match) {
     let year = match[1];
     if (Number(year) < defaultYear) year = String(defaultYear);
-    const month = match[2].padStart(2, '0');
-    const day = match[3].padStart(2, '0');
-    return `${year}-${month}-${day}`;
+    const mNum = Number(match[2]);
+    const dNum = Number(match[3]);
+    if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+      return `${year}-${String(mNum).padStart(2, '0')}-${String(dNum).padStart(2, '0')}`;
+    }
+    return null;
   }
 
   // Format 2: DD-MM-YYYY or DD/MM/YYYY or DD.MM.YYYY (or with 2-digit year)
   match = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})$/);
   if (match) {
-    const day = match[1].padStart(2, '0');
-    const month = match[2].padStart(2, '0');
+    const dNum = Number(match[1]);
+    const mNum = Number(match[2]);
+    if (mNum < 1 || mNum > 12 || dNum < 1 || dNum > 31) return null;
+    const day = String(dNum).padStart(2, '0');
+    const month = String(mNum).padStart(2, '0');
     let year = match[3];
     if (year.length === 2) year = `20${year}`;
     if (Number(year) < defaultYear) year = String(defaultYear);
@@ -273,17 +297,23 @@ function parseDateString(rawDate, defaultYear = new Date().getFullYear()) {
   // Format 3: DD/MM or DD-MM or DD.MM (without year)
   match = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})$/);
   if (match) {
-    const day = match[1].padStart(2, '0');
-    const month = match[2].padStart(2, '0');
-    return `${defaultYear}-${month}-${day}`;
+    const dNum = Number(match[1]);
+    const mNum = Number(match[2]);
+    if (mNum < 1 || mNum > 12 || dNum < 1 || dNum > 31) return null;
+    const day = String(dNum).padStart(2, '0');
+    const month = String(mNum).padStart(2, '0');
+    return rollYearIfStaleNoExplicitYear(defaultYear, month, day, false);
   }
 
   // Format 4: 15 Sep 2026, 15-Sep-2026, 15SEP26, 15 SEP, 8 Oct
   match = clean.match(/^(\d{1,2})[\s\-\.]?([a-zA-Z]{3,9})[\s\-\.]?(\d{2,4})?$/);
   if (match) {
-    const day = match[1].padStart(2, '0');
+    const dNum = Number(match[1]);
+    if (dNum < 1 || dNum > 31) return null;
+    const day = String(dNum).padStart(2, '0');
     const monStr = match[2].toLowerCase().substring(0, 3);
     const month = MONTH_MAP[monStr];
+    const hasExplicitYear = Boolean(match[3]);
     let year = match[3];
     if (year && year.length === 2) {
       year = `20${year}`;
@@ -292,7 +322,7 @@ function parseDateString(rawDate, defaultYear = new Date().getFullYear()) {
     }
     if (Number(year) < defaultYear) year = String(defaultYear);
     if (month) {
-      return `${year}-${month}-${day}`;
+      return rollYearIfStaleNoExplicitYear(year, month, day, hasExplicitYear);
     }
   }
 
@@ -301,7 +331,10 @@ function parseDateString(rawDate, defaultYear = new Date().getFullYear()) {
   if (match) {
     const monStr = match[1].toLowerCase().substring(0, 3);
     const month = MONTH_MAP[monStr];
-    const day = match[2].padStart(2, '0');
+    const dNum = Number(match[2]);
+    if (dNum < 1 || dNum > 31) return null;
+    const day = String(dNum).padStart(2, '0');
+    const hasExplicitYear = Boolean(match[3]);
     let year = match[3];
     if (year && year.length === 2) {
       year = `20${year}`;
@@ -310,7 +343,7 @@ function parseDateString(rawDate, defaultYear = new Date().getFullYear()) {
     }
     if (Number(year) < defaultYear) year = String(defaultYear);
     if (month) {
-      return `${year}-${month}-${day}`;
+      return rollYearIfStaleNoExplicitYear(year, month, day, hasExplicitYear);
     }
   }
 
@@ -595,19 +628,54 @@ function parseWhatsAppFareText(text, defaults = {}) {
     const farePos = lineWithoutTiming.indexOf(fareMatch[0]);
     const textBeforeFare = lineWithoutTiming.slice(0, farePos).trim();
 
-    // CASE A: Date Range with "TO" e.g. "23 SEP TO 02 OCT (ALL DATES)" or "15 SEP TO 30 SEP"
-    const rangeRegex = /(\d{1,2}[\s\-\/](?:[a-zA-Z]{3,9}|\d{1,2}))\s*(?:TO|THRU|TILL|UNTIL|[-–—]|->|-->|–>|—>|>|→|➔|➜)\s*(\d{1,2}[\s\-\/](?:[a-zA-Z]{3,9}|\d{1,2})(?:[\s\-\/]\d{2,4})?)/i;
-    const rangeMatch = textBeforeFare.match(rangeRegex);
+    // CASE 0: Hyphenated discrete day list with trailing month (3+ numbers, e.g. "03-05-06-10-12-13 DEC" or "07-08-09-10 DEC")
+    const hyphenListMatch = textBeforeFare.match(/\b(\d{1,2}(?:\s*-\s*\d{1,2}){2,})\s*([a-zA-Z]{3,9})(?:\s*(\d{2,4}))?/i);
+    if (hyphenListMatch) {
+      const days = hyphenListMatch[1].split(/\s*-\s*/).map(Number).filter(n => n >= 1 && n <= 31);
+      const monStr = hyphenListMatch[2].toLowerCase().slice(0, 3);
+      const yrSuffix = hyphenListMatch[3] ? ` ${hyphenListMatch[3]}` : '';
+      if (MONTH_MAP[monStr] && days.length >= 2) {
+        for (const dNum of days) {
+          const pDate = parseDateString(`${dNum} ${monStr}${yrSuffix}`, currentYear);
+          if (pDate) {
+            records.push({
+              airline_code: activeAirline || fallbackAirline || 'AI',
+              origin: activeOrigin || fallbackOrigin || 'ATQ',
+              destination: activeDestination || fallbackDestination || 'DXB',
+              travel_date: pDate,
+              flight_number: activeFlightNo,
+              net_fare: fareAmount,
+              currency: 'INR',
+              cabin: 'ECONOMY',
+              baggage: activeBaggage,
+              is_refundable: activeRefundable,
+              remarks: 'Flyer Date List',
+              original_text: line
+            });
+          }
+        }
+        continue;
+      }
+    }
 
-    if (rangeMatch) {
-      const sDate = parseDateString(rangeMatch[1], currentYear);
-      const eDate = parseDateString(rangeMatch[2], currentYear);
+    // CASE A: Date Range with "TO" e.g. "23 SEP TO 02 OCT (ALL DATES)", "24 NOV TO 30 NOV", or "24 TO 30 NOV"
+    const rangeRegex = /(\d{1,2}[\s\-\/](?:[a-zA-Z]{3,9}|\d{1,2}))\s*(?:TO|THRU|TILL|UNTIL|[-–—]|->|-->|–>|—>|>|→|➔|➜)\s*(\d{1,2}[\s\-\/](?:[a-zA-Z]{3,9}|\d{1,2})(?:[\s\-\/]\d{2,4})?)/i;
+    const sameMonthRangeRegex = /(\d{1,2})\s*(?:TO|THRU|TILL|UNTIL)\s*(\d{1,2})\s+([a-zA-Z]{3,9})(?:\s+(\d{2,4}))?/i;
+    const rangeMatch = textBeforeFare.match(rangeRegex);
+    const sameMonthRangeMatch = !rangeMatch ? textBeforeFare.match(sameMonthRangeRegex) : null;
+
+    if (rangeMatch || sameMonthRangeMatch) {
+      const sRaw = rangeMatch ? rangeMatch[1] : `${sameMonthRangeMatch[1]} ${sameMonthRangeMatch[3]}${sameMonthRangeMatch[4] ? ' ' + sameMonthRangeMatch[4] : ''}`;
+      const eRaw = rangeMatch ? rangeMatch[2] : `${sameMonthRangeMatch[2]} ${sameMonthRangeMatch[3]}${sameMonthRangeMatch[4] ? ' ' + sameMonthRangeMatch[4] : ''}`;
+      const sDate = parseDateString(sRaw, currentYear);
+      const eDate = parseDateString(eRaw, currentYear);
       if (sDate && eDate) {
         const sObj = new Date(sDate);
         const eObj = new Date(eDate);
         if (!isNaN(sObj.getTime()) && !isNaN(eObj.getTime()) && sObj <= eObj) {
-          let curr = new Date(sObj);
-          while (curr <= eObj) {
+          const curr = new Date(sObj);
+          let guard = 0;
+          while (curr <= eObj && guard < 120) {
             records.push({
               airline_code: activeAirline || fallbackAirline || 'AI',
               origin: activeOrigin || fallbackOrigin || 'ATQ',
@@ -619,23 +687,34 @@ function parseWhatsAppFareText(text, defaults = {}) {
               cabin: 'ECONOMY',
               baggage: activeBaggage,
               is_refundable: activeRefundable,
-              remarks: `Flyer Range: ${rangeMatch[0]}`,
+              remarks: `Flyer Range: ${(rangeMatch || sameMonthRangeMatch)[0]}`,
               original_text: line
             });
-            curr.setDate(curr.getDate() + 1);
+            curr.setUTCDate(curr.getUTCDate() + 1);
+            guard++;
           }
           continue;
         }
       }
     }
 
-    // CASE B: Multiple dates on one line separated by "&" or ","
-    // e.g. "15 SEP & 16 SEP & 17 SEP & 18 SEP" or "19 SEP & 20 SEP" or "14 SEP"
-    const dateChunks = textBeforeFare.split(/\s*&\s*|\s*,\s*|\s*\+\s*/);
+    // CASE B: Multiple dates on one line separated by "&", ",", "+", or "and" (supports trailing month e.g. "21, 22, 23 NOV")
+    const dateChunks = textBeforeFare.split(/\s*(?:&|,|\+|\band\b)\s*/i);
     let matchedInChunk = false;
+    let trailingMonthYear = '';
+    for (let cIdx = dateChunks.length - 1; cIdx >= 0; cIdx--) {
+      const mMatch = dateChunks[cIdx].match(/\b([a-zA-Z]{3,9})(?:\s+(\d{2,4}))?\b/);
+      if (mMatch && MONTH_MAP[mMatch[1].toLowerCase().slice(0, 3)]) {
+        trailingMonthYear = `${mMatch[1]}${mMatch[2] ? ' ' + mMatch[2] : ''}`;
+        break;
+      }
+    }
 
     for (const chunk of dateChunks) {
-      const cleanChunk = chunk.replace(/[\(\)]/g, '').trim();
+      let cleanChunk = chunk.replace(/[\(\)]/g, '').trim();
+      if (/^\d{1,2}$/.test(cleanChunk) && trailingMonthYear) {
+        cleanChunk = `${cleanChunk} ${trailingMonthYear}`;
+      }
       const pDate = parseDateString(cleanChunk, currentYear);
       if (pDate) {
         matchedInChunk = true;

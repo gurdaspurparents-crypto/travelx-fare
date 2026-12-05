@@ -221,20 +221,27 @@ export default function ImageOcrUploader({
 
   const compressImageForScan = (file) => {
     return new Promise((resolve) => {
+      // Send compact images (< 650 KB) untouched to preserve razor-sharp text & skip canvas re-encoding delay
+      if (file && file.size > 0 && file.size <= 650 * 1024 && (file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/webp')) {
+        fileToBase64(file).then(resolve).catch(() => resolve(''));
+        return;
+      }
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
-        // Constrain max dimension to 1100px so flyer is fast to upload & process
-        const maxDim = 1100;
+        // Keep resolution up to 2048px and 0.90 quality so small digits & table cells remain crystal clear
+        const maxDim = 2048;
         const maxSide = Math.max(img.width, img.height);
         const scale = maxSide > maxDim ? maxDim / maxSide : 1;
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(img.width * scale));
         canvas.height = Math.max(1, Math.round(img.height * scale));
         const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         URL.revokeObjectURL(url);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
+        resolve(canvas.toDataURL('image/jpeg', 0.90));
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
@@ -267,7 +274,8 @@ export default function ImageOcrUploader({
         throw new Error('KEY_REQUIRED_GEMINI');
       }
       let preferredModel = localStorage.getItem('travelx_last_working_gemini_model') || null;
-      if (preferredModel && (preferredModel.includes('3.') || preferredModel.includes('2.5') || preferredModel.includes('3.8'))) {
+      // Never lock browser cache onto low-accuracy -lite or obsolete 3.8 models
+      if (preferredModel && (preferredModel.includes('lite') || preferredModel.includes('3.8'))) {
         localStorage.removeItem('travelx_last_working_gemini_model');
         preferredModel = null;
       }
@@ -283,8 +291,9 @@ export default function ImageOcrUploader({
           preferredModel
         });
         if (geminiResult?.success && Array.isArray(geminiResult.records) && geminiResult.records.length > 0) {
-          if (geminiResult.model) {
-            localStorage.setItem('travelx_last_working_gemini_model', String(geminiResult.model).replace(/#plain$/, ''));
+          const cleanModel = String(geminiResult.model || '').replace(/#plain$/, '');
+          if (cleanModel && !cleanModel.includes('lite')) {
+            localStorage.setItem('travelx_last_working_gemini_model', cleanModel);
           }
           return geminiResult;
         }
@@ -295,7 +304,7 @@ export default function ImageOcrUploader({
         geminiErrorMsg = geminiErr?.message || 'Gemini scan failed';
       }
 
-      // Automatic Local OCR Fallback if Gemini failed or is experiencing high demand
+      // Automatic Local OCR Fallback only if Gemini failed completely
       try {
         console.warn('Gemini error, attempting automatic fallback to Local Browser OCR:', geminiErrorMsg);
         const ocr = await parseImageFares(file, defaults);
@@ -303,7 +312,9 @@ export default function ImageOcrUploader({
           return {
             ...ocr,
             success: true,
-            provider: 'ocr'
+            provider: 'ocr',
+            usedOfflineFallback: true,
+            geminiErrorMsg
           };
         }
       } catch (ocrErr) {
@@ -438,9 +449,12 @@ export default function ImageOcrUploader({
           updateFlyerStatusInUI(task.flyerId, 'done', tagged.length);
           publishCombinedRecords(false); // Live stream into table immediately!
 
+          const modelLabel = result.model ? ` (${result.model})` : '';
           setStatus({
-            type: 'success',
-            text: `⚡ Extracted ${tagged.length} fares from ${task.fileName}! ${queueRef.current.length > 0 ? `(${queueRef.current.length} waiting in queue...)` : ''}`
+            type: result.usedOfflineFallback ? 'info' : 'success',
+            text: result.usedOfflineFallback
+              ? `⚠️ Offline OCR se ${tagged.length} fares nikale gaye (${task.fileName}) — save karne se pehle dates/rates check kar lein.`
+              : `⚡ Extracted ${tagged.length} fares from ${task.fileName}${modelLabel}! ${queueRef.current.length > 0 ? `(${queueRef.current.length} waiting in queue...)` : ''}`
           });
         } else {
           const errMsg = result?.error || 'No dates or fares found in flyer';

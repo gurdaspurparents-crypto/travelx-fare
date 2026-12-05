@@ -271,38 +271,123 @@ function extractCleanAirportCode(inputStr, defaultCode = 'ATQ') {
  * Standardize flight records returned by AI model
  */
 function expandTravelDates(raw, year) {
-  const text = String(raw || '')
-    .replace(/\(all dates\)/ig, '')
+  const original = String(raw || '').trim();
+  const hasAllDates = /\ball\s+dates?\b/i.test(original);
+  const text = original
+    .replace(/\(all\s*dates?\)/ig, '')
+    .replace(/\ball\s*dates?\b/ig, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return [];
 
   const months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
-  const range = text.match(/(\d{1,2})\s+([a-z]{3,9})\s+(?:to|till|thru|until|–|—|-)\s+(\d{1,2})\s*([a-z]{3,9})?/i);
-  if (range && Number(range[1]) <= 31 && Number(range[3]) <= 31) {
-    const m1 = months[range[2].toLowerCase().slice(0, 3)];
-    const m2 = months[(range[4] || range[2]).toLowerCase().slice(0, 3)];
-    if (m1 !== undefined && m2 !== undefined) {
-      const start = new Date(year, m1, Number(range[1]));
-      let end = new Date(year, m2, Number(range[3]));
-      if (end < start) end = new Date(year + 1, m2, Number(range[3]));
+
+  // 1. Hyphenated discrete day list (3+ days) e.g. "03-05-06-10-12-13 DEC" or "07-08-09-10 DEC 2026"
+  const hyphenList = text.match(/^(\d{1,2}(?:\s*-\s*\d{1,2}){2,})\s*([a-z]{3,9})(?:\s+(\d{2,4}))?$/i);
+  if (hyphenList) {
+    const mStr = hyphenList[2].toLowerCase().slice(0, 3);
+    const yrPart = hyphenList[3] ? ` ${hyphenList[3]}` : '';
+    if (months[mStr] !== undefined) {
       const out = [];
-      for (let d = new Date(start); d <= end && out.length < 45; d.setDate(d.getDate() + 1)) {
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        out.push(`${d.getFullYear()}-${mm}-${dd}`);
+      for (const dPart of hyphenList[1].split(/\s*-\s*/)) {
+        const dNum = Number(dPart);
+        if (dNum >= 1 && dNum <= 31) {
+          const parsed = parseDateString(`${dNum} ${mStr}${yrPart}`, year);
+          if (parsed) out.push(parsed);
+        }
       }
       if (out.length) return out;
     }
   }
 
-  const parts = text.split(/\s*(?:&|,|and)\s*/i);
-  const dates = [];
-  for (const part of parts) {
-    const parsed = parseDateString(part, year);
-    if (parsed) dates.push(parsed);
+  // 2. Date range with explicit "to/till/thru/until/-" and two months, e.g. "24 NOV TO 30 NOV" or "23 SEP TO 02 OCT"
+  const range = text.match(/(\d{1,2})\s*([a-z]{3,9})(?:\s+(\d{2,4}))?\s+(?:to|till|thru|until|–|—|-|->|→)\s+(\d{1,2})\s*([a-z]{3,9})?(?:\s+(\d{2,4}))?/i);
+  if (range && Number(range[1]) <= 31 && Number(range[4]) <= 31) {
+    const m1Str = range[2].toLowerCase().slice(0, 3);
+    const m2Str = (range[5] || range[2]).toLowerCase().slice(0, 3);
+    const yr1 = range[3] ? ` ${range[3]}` : (range[6] ? ` ${range[6]}` : '');
+    const yr2 = range[6] ? ` ${range[6]}` : (range[3] ? ` ${range[3]}` : '');
+    if (months[m1Str] !== undefined && months[m2Str] !== undefined) {
+      const startIso = parseDateString(`${range[1]} ${m1Str}${yr1}`, year);
+      const endIso = parseDateString(`${range[4]} ${m2Str}${yr2}`, year);
+      if (startIso && endIso) {
+        const start = new Date(startIso);
+        let end = new Date(endIso);
+        if (end < start) {
+          end = new Date(Date.UTC(start.getUTCFullYear() + 1, months[m2Str], Number(range[4])));
+        }
+        const out = [];
+        for (let d = new Date(start); d <= end && out.length < 90; d.setUTCDate(d.getUTCDate() + 1)) {
+          out.push(d.toISOString().slice(0, 10));
+        }
+        if (out.length) return out;
+      }
+    }
   }
-  return dates;
+
+  // 3. Same-month range without first month, e.g. "24 TO 30 NOV" or "24-30 NOV"
+  const sameMonthRange = text.match(/^(\d{1,2})\s*(?:to|till|thru|until|–|—|-)\s*(\d{1,2})\s+([a-z]{3,9})(?:\s+(\d{2,4}))?$/i);
+  if (sameMonthRange && Number(sameMonthRange[1]) <= 31 && Number(sameMonthRange[2]) <= 31) {
+    const mStr = sameMonthRange[3].toLowerCase().slice(0, 3);
+    const yrPart = sameMonthRange[4] ? ` ${sameMonthRange[4]}` : '';
+    if (months[mStr] !== undefined) {
+      const startIso = parseDateString(`${sameMonthRange[1]} ${mStr}${yrPart}`, year);
+      const endIso = parseDateString(`${sameMonthRange[2]} ${mStr}${yrPart}`, year);
+      if (startIso && endIso) {
+        const start = new Date(startIso);
+        const end = new Date(endIso);
+        if (start <= end && (hasAllDates || /to|till|thru|until/i.test(text) || (end - start) / 86400000 >= 1)) {
+          const out = [];
+          for (let d = new Date(start); d <= end && out.length < 90; d.setUTCDate(d.getUTCDate() + 1)) {
+            out.push(d.toISOString().slice(0, 10));
+          }
+          if (out.length) return out;
+        }
+      }
+    }
+  }
+
+  // 4. Multiple dates separated by &, comma, +, or "and" — propagate trailing month backwards (e.g. "21, 22, 23 NOV")
+  const parts = text.split(/\s*(?:&|,|\+|\band\b)\s*/i).map(p => p.trim()).filter(Boolean);
+  const datesReversed = [];
+  let activeMonthYear = '';
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    let part = parts[i];
+    // Handle nested hyphenated chunk inside comma/ampersand list e.g. "28 NOV, 03-05-06 DEC"
+    const subHyphen = part.match(/^(\d{1,2}(?:\s*-\s*\d{1,2})+)\s*([a-z]{3,9})(?:\s+(\d{2,4}))?$/i);
+    if (subHyphen && months[subHyphen[2].toLowerCase().slice(0, 3)] !== undefined) {
+      activeMonthYear = `${subHyphen[2]}${subHyphen[3] ? ' ' + subHyphen[3] : ''}`;
+      const subDays = subHyphen[1].split(/\s*-\s*/).map(Number).filter(n => n >= 1 && n <= 31);
+      const subDates = [];
+      for (const dn of subDays) {
+        const pd = parseDateString(`${dn} ${activeMonthYear}`, year);
+        if (pd) subDates.push(pd);
+      }
+      for (let k = subDates.length - 1; k >= 0; k--) {
+        datesReversed.push(subDates[k]);
+      }
+      continue;
+    }
+
+    const monMatch = part.match(/\b([a-z]{3,9})(?:\s+(\d{2,4}))?\b/i);
+    if (monMatch && months[monMatch[1].toLowerCase().slice(0, 3)] !== undefined) {
+      activeMonthYear = `${monMatch[1]}${monMatch[2] ? ' ' + monMatch[2] : ''}`;
+    } else if (/^\d{1,2}$/.test(part) && activeMonthYear) {
+      part = `${part} ${activeMonthYear}`;
+    }
+
+    const parsed = parseDateString(part, year);
+    if (parsed) datesReversed.push(parsed);
+  }
+
+  if (datesReversed.length) {
+    return datesReversed.reverse();
+  }
+
+  // 5. Fallback single date parse
+  const single = parseDateString(text, year);
+  return single ? [single] : [];
 }
 
 function parseModelPayload(rawText) {
@@ -335,14 +420,14 @@ function parseModelPayload(rawText) {
 
     // If still failing, extract individual JSON objects with regex
     if (!parsed) {
-      const regex = /\{[^{}]*?"travel_date"[^{}]*?\}/g;
+      const regex = /\{[^{}]*?(?:"travel_date"|"date_text"|"date")[^{}]*?\}/g;
       const matches = text.match(regex);
       if (matches && matches.length > 0) {
         const recovered = [];
         for (const m of matches) {
           try {
             const obj = JSON.parse(m);
-            if (obj.travel_date && (obj.net_fare || obj.fare || obj.price)) {
+            if ((obj.travel_date || obj.date_text || obj.date) && (obj.net_fare || obj.fare || obj.price)) {
               recovered.push(obj);
             }
           } catch (_) {}
@@ -369,21 +454,34 @@ function parseModelPayload(rawText) {
   };
 }
 
+function parseNumericPrice(rawVal) {
+  let s = String(rawVal ?? '').trim();
+  if (!s) return NaN;
+  // Handle European/OCR dot thousands separator like "21.500" (no comma, exactly 3 trailing digits)
+  s = s.replace(/[^0-9.,]/g, '');
+  if (/^\d{1,3}\.\d{3}$/.test(s)) {
+    s = s.replace('.', '');
+  } else {
+    s = s.replace(/,/g, '');
+  }
+  return parseFloat(s);
+}
+
 function pickNumericFare(item) {
   const candidates = [item.net_fare, item.fare, item.rate, item.price, item.amount, item.fare_amount];
   for (const c of candidates) {
     if (c && typeof c === 'object') {
-      const nested = parseFloat(String(c.amount || c.value || c.net || '').replace(/[^0-9.]/g, ''));
+      const nested = parseNumericPrice(c.amount || c.value || c.net || '');
       if (!isNaN(nested) && nested > 500) return nested;
     }
-    const n = parseFloat(String(c ?? '').replace(/[^0-9.]/g, ''));
+    const n = parseNumericPrice(c);
     if (!isNaN(n) && n > 500) return n;
   }
   return NaN;
 }
 
 function dateSourceFromItem(item) {
-  const direct = item.travel_date || item.date || item.dates || item.date_label || item.date_text || item.date_range || item.travel_dates || item.period || '';
+  const direct = item.date_text || item.travel_date || item.date || item.dates || item.date_label || item.date_range || item.travel_dates || item.period || '';
   if (Array.isArray(direct)) return direct.join(', ');
   if (direct && typeof direct === 'object') return String(direct.text || direct.label || direct.value || '');
   return String(direct || '');
@@ -426,6 +524,8 @@ function standardizeAIRecords(rawRecords = [], defaults = {}) {
           destination: destination.slice(0, 3),
           airline_code: cleanAirline,
           flight_number: item.flight_number || '',
+          departure_time: item.departure_time || '',
+          arrival_time: item.arrival_time || '',
           travel_date: dateStr,
           net_fare: fare,
           currency: 'INR',
@@ -461,6 +561,8 @@ function asVisionRecord(row) {
     destination: String(row.destination || 'DXB').toUpperCase().slice(0, 3),
     airline_code: normalizeAirlineCode(row.airline_code, row.flight_number, row.airline_code || 'AI'),
     flight_number: row.flight_number || '',
+    departure_time: row.departure_time || '',
+    arrival_time: row.arrival_time || '',
     travel_date: row.travel_date,
     net_fare: Number(row.net_fare),
     currency: 'INR',
@@ -525,187 +627,97 @@ function buildRecordsFromModelText(rawText, defaults = {}) {
   return unionVisionRecords([fromJson, fromText]);
 }
 
-const VISION_SYSTEM_PROMPT = `You are an expert AI flight data extractor for travel agents.
-Extract ALL flight fares from this airline rate card flyer or online booking portal screenshot into clean, structured JSON.
+function buildVisionSystemPrompt() {
+  const now = new Date();
+  const todayISO = now.toISOString().slice(0, 10);
+  const currentYear = now.getFullYear();
+  const nextYear = currentYear + 1;
+  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const currentMonthName = monthNames[now.getMonth()];
 
-CRITICAL INSTRUCTIONS:
+  return `You are a precision AI flight fare data extractor for Indian B2B travel agents.
+TODAY'S DATE: ${todayISO} (${currentMonthName} ${currentYear}).
 
-1. ONLINE BOOKING PORTAL & CALENDAR POPUP SCREENSHOTS (e.g. GhaiTravels | TravelX, Akbar, TBO, Jazeera Airways, MakeMyTrip, Cleartrip):
-   Many vendor rate screenshots are web portal searches with an interactive 2-month calendar picker:
-   * SECTOR / ROUTE EXTRACTION:
-     - Look at the top search bar:
-       * "DEPARTURE FROM": e.g. "New Delhi (DEL)", "Amritsar (ATQ)", "Chandigarh (IXC)", etc. -> extract 3-letter IATA code: Origin is "DEL".
-       * "GOING TO": e.g. "Kuwait City (KWI)", "Dubai (DXB)", "Sharjah (SHJ)", "Doha (DOH)", "Abu Dhabi (AUH)", etc. -> extract 3-letter IATA code: Destination is "KWI".
-     - Convert city names to standard 3-letter IATA codes (e.g. New Delhi = DEL, Kuwait City = KWI, Amritsar = ATQ, Dubai = DXB, Sharjah = SHJ, Abu Dhabi = AUH).
-     - Every date/fare extracted from this screenshot inherits this Origin and Destination (e.g. DEL -> KWI).
-   * CALENDAR MONTH & YEAR HEADERS:
-     - Often 2 months are shown side-by-side (e.g. "November 2026" on the left, "December 2026" on the right).
-     - Days in the left grid belong to the left month (e.g. "November 2026" -> Year: 2026, Month: 11).
-     - Days in the right grid belong to the right month (e.g. "December 2026" -> Year: 2026, Month: 12).
-   * CALENDAR DAY CELLS WITH FARES:
-     - Inside calendar day cells (under columns SU, MO, TU, WE, TH, FR, SA):
-       * The top number is the Day of month (e.g. "18", "25").
-       * Below the day number, look for printed fares (e.g. "₹17,600", "17600", "₹18,500", "14800").
-       * Extract every calendar day that has a fare amount printed:
-         - Day 18 in November 2026 with "₹17,600" -> travel_date: "2026-11-18", net_fare: 17600
-         - Day 25 in November 2026 with "₹17,600" -> travel_date: "2026-11-25", net_fare: 17600
-   * AIRLINE DETECTION IN PORTAL SCREENSHOTS:
-     - Look for the airline logo, name, or flight cards displayed on the screen (e.g. below the calendar):
-       * "Jazeera Airways" or "Jazeera" or Jazeera logo -> airline_code: "J9".
-       * "Air India Express" -> airline_code: "IX".
-       * "IndiGo" -> airline_code: "6E".
-       * "SpiceJet" -> airline_code: "SG".
-       * "Kuwait Airways" -> airline_code: "KU".
-       * "Air Arabia" -> airline_code: "G9".
-       * "Flydubai" -> airline_code: "FZ".
-       * "Akasa Air" -> airline_code: "QP".
-       * "Etihad Airways" -> airline_code: "EY".
-       * "Emirates" -> airline_code: "EK".
-       * "Qatar Airways" -> airline_code: "QR".
-       * "Oman Air" -> airline_code: "WY".
-       * "Gulf Air" -> airline_code: "GF".
-       * "SalamAir" -> airline_code: "OV".
-       * "Flynas" -> airline_code: "XY".
-       * "Flyadeal" -> airline_code: "F3".
-       * "Saudia" -> airline_code: "SV".
-     - In GhaiTravels / TravelX screenshots, look at the flight card below the calendar (e.g. "Wednesday 18 November", "Lowest fare", "Jazeera Airways") -> Airline is "J9".
-     - If a specific flight number is shown (e.g. "J9 406"), include it in flight_number.
-   * FLIGHT RESULT CARDS BELOW CALENDAR:
-     - If the portal shows detailed flight cards below the calendar for the selected date (e.g. "Wednesday 18 November", "Jazeera Airways", fare: 17600):
-       - Extract that date, airline, flight number, and fare!
+CRITICAL ACCURACY & SPEED RULES:
 
-   * GHAI TRAVELS B2B "SPECIAL FARES" CARD SCREENSHOTS (e.g. b2b.ghaitravels.in/app/special-fares/ATQ-DXB):
-     - ROUTE / SECTOR:
-       * Look at the top search bar: "FROM Amritsar (ATQ) ➔ TO Dubai (DXB)" or URL "/special-fares/ATQ-DXB" -> Origin is "ATQ", Destination is "DXB".
-     - INDIVIDUAL FLIGHT CARDS:
-       * Each horizontal white card on the page is an individual flight option.
-       * DATE: Look at the green rounded pill at the top of the card (e.g. "TUE 10 NOV", "WED 11 NOV", "THU 12 NOV", "SAT 14 NOV", "SUN 15 NOV"):
-         - "TUE 10 NOV" -> travel_date: "2026-11-10"
-         - "WED 11 NOV" -> travel_date: "2026-11-11"
-         - "THU 12 NOV" -> travel_date: "2026-11-12"
-         - "SAT 14 NOV" -> travel_date: "2026-11-14"
-         - "SUN 15 NOV" -> travel_date: "2026-11-15"
-       * AIRLINE & FLIGHT NUMBER:
-         - Look at the airline logo and text on the left of each card:
-           * "Spicejet" with "5155 | A320" -> airline_code: "SG", flight_number: "SG 5155".
-           * "Air India Express" with "113 | ." -> airline_code: "IX", flight_number: "IX 113".
-           * "Air India Express" with "107 | ." -> airline_code: "IX", flight_number: "IX 107".
-       * TIMINGS:
-         - Departure time (e.g. "19:35", "05:25", "05:50") -> departure_time.
-         - Arrival time (e.g. "22:20", "08:35", "08:55") -> arrival_time.
-       * FARE:
-         - The big bold price on the right (e.g. "₹16,000", "₹19,800", "₹21,200", "₹21,999") -> net_fare: 16000, 19800, 21200, 21999.
-       * BAGGAGE & REFUNDABLE:
-         - "1 Pc, 7 Kg" cabin + "30 Pc, 1 Kg" or "30 Kg" check-in -> baggage: "30+7 KG".
-         - "NON-REFUNDABLE" tag -> is_refundable: "NON_REFUNDABLE".
-       * Extract EVERY single card visible on the screenshot!
+0. YEAR ROLLOVER RULE:
+   - Current date is ${todayISO}. If a printed date has NO year (e.g. "05 JAN", "12 FEB", "28 DEC"):
+     * Months >= ${currentMonthName} use ${currentYear} (unless clearly late in the cycle).
+     * Future winter/new-year months earlier in the calendar than ${currentMonthName} (e.g. JAN, FEB, MAR when today is December ${currentYear}) MUST use ${nextYear}!
 
-2. MULTI-SECTOR & MULTI-AIRLINE DETECTION (DO NOT STOP AFTER ONE SECTOR):
-   - A single flyer often contains MULTIPLE SECTORS (e.g. BOTH "ATQ - DXB" AND "ATQ - SHJ", "IXC - DXB", etc.) or MULTIPLE AIRLINES (e.g. BOTH "Air India Express (IX)" AND "IndiGo (6E)", "SpiceJet (SG)").
-   - You MUST extract flight records for ALL sectors and ALL airlines found on the image! Do NOT restrict yourself to only one sector or one airline.
-   - Scan every single row, column, table, and flight card from left-to-right and top-to-bottom.
+1. MULTI-SECTOR & MULTI-TABLE ISOLATION (ZERO MIX-UPS):
+   - Flyers often have MULTIPLE stacked tables with different headers (e.g. "AIR INDIA EXPRESS AMRITSAR DUBAI", then "AIR INDIA EXPRESS AMRITSAR SHARJAH", then "INDIGO AMRITSAR SHARJAH", then "AIR INDIA EXPRESS AMRITSAR ABUDHABI").
+   - Before reading rows of any table/section, lock onto THAT section's exact Airline and Origin/Destination header.
+   - NEVER bleed the previous table's airline or route into the next table!
+   - Extract EVERY table, EVERY row, EVERY card, and EVERY calendar cell visible in the image — top-to-bottom, left-to-right.
 
-3. GRID OF FLIGHT RATE CARDS / BOXES (30 to 100+ CARDS):
-   - If the flyer consists of a grid of rectangular cards/boxes (e.g. multiple rows and columns of cards):
-     * Read the Route on each card (e.g. some cards are "ATQ - SHJ", while other cards are "ATQ - DXB").
-     * Read the Travel Date (e.g. "08/10/2026", "15 OCT", "22-10-2026").
-     * Read the Net Fare (e.g. "16200", "Fare: 17500/-").
-     * Read the Airline (e.g. "Air India Express" -> "IX", "IndiGo" -> "6E", "SpiceJet" -> "SG").
-   - You MUST scan EVERY card row-by-row and column-by-column.
-   - Do NOT stop after 30 cards or after one sector! Extract ALL cards.
+2. EXACT NET FARE & NOISE FILTERING:
+   - Read every fare digit carefully (do NOT round or alter digits: 20500 != 20000, 24300 != 24000, 19900 != 19000).
+   - Strip currency symbols/commas (e.g. "₹17,600" -> 17600, "Rs 21,500/-" -> 21500).
+   - NEVER mistake flight timings like "(05.25 AM - 08.30 AM)" or "(11.55 - 14.50)", flight numbers like "(IX 115)" or "SG 5155", phone numbers like "0181-4150999", baggage "30+07 KG", or seat counts for fares or dates!
+   - Optionally extract flight_number (e.g. "IX 115"), departure_time (e.g. "05:25"), arrival_time (e.g. "08:30") if cleanly visible.
 
-4. SECTOR & ROUTE EXTRACTION:
-   - The flyer may contain ANY SECTOR (domestic or international).
-   - Look for route indicators such as "AIP - NDC", "ATQ → DXB", "ATQ - SHJ", "IXC -> DXB", "DEL - BOM", "DEL - KWI", etc.
-   - CRITICAL: NEVER force, assume, or default the route to "ATQ - DXB" if the flyer or portal shows a different route (such as DEL - KWI, AIP - NDC, IXC - DXB, etc.). ALWAYS extract the EXACT 3-letter origin and destination airport codes!
+3. FAST + EXACT DATE REPRESENTATION (USE "date_text" FOR GROUPED LINES!):
+   - For tabular flyer rows that show a range or multi-date string (e.g. "24 NOV TO 30 NOV (ALL DATES)", "07-08-09-10-11-12-14-15-16-17-18 DEC", "21 NOV & 22 NOV & 23 NOV"):
+     * Put the EXACT printed date string in "date_text" (and omit "travel_date") in ONE row object — our server expands ranges and lists deterministically with 100% accuracy and faster speed!
+   - For single-date rows, flight cards, or 2-month calendar cells:
+     * Output "travel_date": "YYYY-MM-DD".
 
-5. AIRLINE & FLIGHT NUMBER EXTRACTION:
-   - Look for airline indicators such as:
-     * "J9" or "Jazeera Airways" -> "J9"
-     * "XJ" or "XJ 230" -> "XJ" (Thai AirAsia X)
-     * "FD" -> "FD" (Thai AirAsia)
-     * "S5" or "S5235/186" -> "S5" (Star Air)
-     * "IX" or "IX 191" -> "IX" (Air India Express)
-     * "SG" -> "SG" (SpiceJet)
-     * "6E" -> "6E" (IndiGo)
-     * "AI" -> "AI" (Air India)
-     * "UK" -> "UK" (Vistara)
-     * "QP" -> "QP" (Akasa Air)
-     * "IC" -> "IC" (Fly91)
-     * "G9" -> "G9" (Air Arabia)
-     * "FZ" -> "FZ" (Flydubai)
-     * "KU" -> "KU" (Kuwait Airways)
-     * "TG" -> "TG" (Thai Airways)
-     * "SL" -> "SL" (Thai Lion Air)
-   - CRITICAL: ALWAYS return ONLY the 2-letter uppercase IATA code for airline_code. NEVER output full airline names like "IndiGo", "SpiceJet", or "Jazeera Airways" in the airline_code field!
-   - NEVER overwrite or default J9, XJ, FD, S5, SG, IX, 6E to AI.
+4. ONLINE BOOKING PORTAL & CALENDAR POPUP SCREENSHOTS (GhaiTravels, TravelX, Akbar, TBO, Jazeera):
+   - SECTOR / ROUTE: Look at the top search bar ("DEPARTURE FROM" / "FROM" and "GOING TO" / "TO") or URL slug (e.g. "/special-fares/ATQ-DXB") -> convert to 3-letter IATA codes.
+   - 2-MONTH CALENDAR POPUPS: Match left calendar days to the left Month/Year header and right calendar days to the right Month/Year header. Extract EVERY day cell that displays a fare!
+   - PORTAL AIRLINE: Look at airline logo/text on flight cards (e.g. "Jazeera Airways" -> "J9", "Spicejet" -> "SG", "Air India Express" -> "IX", "IndiGo" -> "6E", "Air Arabia" -> "G9", "Flydubai" -> "FZ").
+   - B2B FLIGHT CARDS: Extract each card's green date pill, airline, flight number, timings, and bold right-hand fare.
 
-6. CALENDAR VIEW / MONTHLY GRID FLYERS:
-   - If the flyer is structured as a monthly calendar (e.g. header says "Sep 2026", "October 2026", "November 2026", etc.):
-     * Read the Month & Year header.
-     * Identify each active day cell with a fare.
-     * Output a distinct record for EVERY active day box in the calendar with a fare!
+5. GRID OF RATE CARDS / BOXES:
+   - Scan every box row-by-row and column-by-column; do not stop early.
 
-7. MULTI-DATE STREAKS & RANGES (FOR TEXT FLYERS):
-   - For lines with multiple dates (e.g., "15 SEP & 16 SEP & 17 SEP & 18 SEP 20800"), generate a SEPARATE record for EVERY date with that net fare.
-   - For date ranges (e.g., "23 SEP TO 02 OCT (ALL DATES) 17800"), generate a SEPARATE record for EVERY individual calendar day with that net fare.
+6. AIRLINE IATA CODES (ALWAYS 2-LETTER UPPERCASE CODE):
+   - Air India Express = IX | IndiGo = 6E | Air India = AI | SpiceJet = SG | Vistara = UK | Akasa Air = QP
+   - Air Arabia = G9 | Flydubai = FZ | Emirates = EK | Etihad = EY | Qatar = QR | Oman Air = WY | SalamAir = OV
+   - Jazeera Airways = J9 | Kuwait Airways = KU | Gulf Air = GF | Saudia = SV | Flynas = XY | Flyadeal = F3
+   - Thai AirAsia X = XJ | Thai AirAsia = FD | AirAsia = AK | Thai Airways = TG | Thai Lion Air = SL | Star Air = S5 | Fly91 = IC
+   - NEVER output full airline names in airline_code; NEVER default J9, XJ, FD, S5, SG, IX, 6E to AI when printed on flyer.
 
-8. IATA CODES CONVERSION:
-   - Convert city names to 3-letter IATA airport codes:
-     * Delhi / New Delhi = DEL
-     * Kuwait / Kuwait City = KWI
-     * Amritsar = ATQ
-     * Dubai = DXB
-     * Sharjah = SHJ
-     * Abu Dhabi = AUH
-     * Doha = DOH
-     * Muscat = MCT
-     * Bahrain = BAH
-     * Dammam = DMM
-     * Jeddah = JED
-     * Riyadh = RUH
-     * Chandigarh = IXC
-     * Adampur / Jalandhar = AIP
-     * Nanded = NDC
-     * Mumbai = BOM
-     * Bangalore / Bengaluru = BLR
-     * Chennai = MAA
-     * Hyderabad = HYD
-     * Kolkata = CCU
-     * Hindon = HDO
-     * Kishangarh = KQH
+7. AIRPORT IATA CODES:
+   - Delhi / New Delhi = DEL | Amritsar = ATQ | Chandigarh = IXC | Adampur / Jalandhar = AIP | Nanded = NDC
+   - Mumbai = BOM | Bengaluru = BLR | Chennai = MAA | Hyderabad = HYD | Kolkata = CCU | Jaipur = JAI | Goa = GOI | Hindon = HDO | Kishangarh = KQH
+   - Dubai = DXB | Sharjah = SHJ | Abu Dhabi = AUH | Ras Al Khaimah = RKT | Doha = DOH | Kuwait = KWI | Muscat = MCT | Bahrain = BAH
+   - Dammam = DMM | Jeddah = JED | Riyadh = RUH | Medina = MED | Milan = MXP | Rome = ROM | Toronto = YYZ | London = LHR
+   - Bangkok = BKK | Don Mueang = DMK | Kuala Lumpur = KUL | Singapore = SIN
+   - NEVER force ATQ - DXB if the flyer clearly specifies another route.
 
-9. CLEAN NET FARE:
-   - Extract clean numeric Net Fare (e.g. 17600 from "₹17,600", 9700 from "Rs 9700.00", 20800 from "₹20,800"). Ignore timing brackets like "(08.25 AM - 02.55 AM)" or seat labels like "AS - 1".
+8. BAGGAGE & REFUNDABILITY:
+   - Extract baggage (e.g. "30+07 KG", "30kg", "20kg") and "NON_REFUNDABLE" or "REFUNDABLE".
 
-10. Detect Baggage (e.g., "15kg", "30kg", "30 + 07 KG") and Refundability ("NON_REFUNDABLE" or "REFUNDABLE").
-
-Return ONLY a clean valid JSON object matching this schema:
+Return ONLY a clean valid JSON object (no markdown or commentary):
 {
-  "baggage": "30kg",
+  "baggage": "30+07 KG",
   "is_refundable": "NON_REFUNDABLE",
   "records": [
     {
-      "origin": "DEL",
-      "destination": "KWI",
-      "airline_code": "J9",
+      "origin": "ATQ",
+      "destination": "SHJ",
+      "airline_code": "6E",
       "flight_number": "",
-      "travel_date": "2026-11-18",
-      "net_fare": 17600
+      "departure_time": "11:55",
+      "arrival_time": "14:50",
+      "date_text": "07-08-09-10 DEC",
+      "net_fare": 24000
     },
     {
       "origin": "DEL",
       "destination": "KWI",
       "airline_code": "J9",
-      "flight_number": "",
-      "travel_date": "2026-11-25",
+      "flight_number": "J9 406",
+      "travel_date": "${currentYear}-12-18",
       "net_fare": 17600
     }
   ]
+}`;
 }
-For date ranges or streaks, you can put the printed text in "date_text" (e.g. "01 OCT TO 05 OCT" or "20 SEP & 21 SEP") or individual dates in "travel_date".
-Do NOT output duplicate text or explanation. Return JSON only.
-`;
+
+const VISION_SYSTEM_PROMPT = buildVisionSystemPrompt();
 
 /**
  * Parse Image using OpenAI ChatGPT (GPT-4o-mini Vision)
@@ -716,6 +728,7 @@ async function parseImageWithOpenAI(imageBase64, apiKey, defaults = {}) {
   }
 
   const cleanBase64 = imageBase64.includes(',') ? imageBase64 : `data:image/jpeg;base64,${imageBase64}`;
+  const systemPrompt = buildVisionSystemPrompt();
 
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -728,14 +741,14 @@ async function parseImageWithOpenAI(imageBase64, apiKey, defaults = {}) {
       messages: [
         {
           role: 'system',
-          content: VISION_SYSTEM_PROMPT
+          content: systemPrompt
         },
         {
           role: 'user',
           content: [
             {
               type: 'text',
-              text: 'Extract all flight rate records from this flyer image. Expand all date streaks and ranges. Return valid JSON only.'
+              text: 'Extract all flight rate records from this flyer image across all sectors, airlines, cards, and dates. Return valid JSON only.'
             },
             {
               type: 'image_url',
@@ -749,7 +762,7 @@ async function parseImageWithOpenAI(imageBase64, apiKey, defaults = {}) {
       ],
       response_format: { type: 'json_object' },
       max_tokens: 8192,
-      temperature: 0.1
+      temperature: 0
     })
   });
 
@@ -789,7 +802,8 @@ function getPersistedWorkingModel() {
     const row = database.prepare("SELECT value FROM app_settings WHERE key = 'last_working_gemini_model'").get();
     if (row && row.value && typeof row.value === 'string' && row.value.trim()) {
       const val = row.value.trim();
-      if (val.startsWith('gemini-')) {
+      // Never lock onto low-accuracy -lite models across sessions
+      if (val.startsWith('gemini-') && !val.includes('lite')) {
         return val;
       }
     }
@@ -800,9 +814,11 @@ function getPersistedWorkingModel() {
 function setPersistedWorkingModel(model) {
   if (!model) return;
   try {
+    const clean = String(model).replace(/#plain$/, '').trim();
+    // Only persist high-accuracy standard/pro models as preferred topPriority
+    if (clean.includes('lite')) return;
     const database = getDb();
     if (!database) return;
-    const clean = String(model).replace(/#plain$/, '').trim();
     database.prepare(`
       INSERT INTO app_settings (key, value, updated_at) 
       VALUES ('last_working_gemini_model', ?, datetime('now', 'localtime'))
@@ -819,15 +835,16 @@ let lastWorkingGeminiModel = null;
 
 /**
  * Dynamically find the best active Gemini model for the user's API Key
+ * Prioritizes high-accuracy Flash models (2.5-flash, 2.0-flash) and keeps -lite strictly as capacity fallback.
  */
 async function getGeminiCandidateModels(apiKey) {
   const fallbackModels = [
-    'gemini-2.0-flash-lite',
-    'gemini-2.0-flash',
     'gemini-2.5-flash',
+    'gemini-2.0-flash',
     'gemini-2.0-flash-001',
+    'gemini-2.5-pro',
     'gemini-2.5-flash-lite',
-    'gemini-1.5-flash-8b',
+    'gemini-2.0-flash-lite',
     'gemini-1.5-flash',
     'gemini-1.5-pro'
   ];
@@ -854,36 +871,45 @@ async function getGeminiCandidateModels(apiKey) {
         const available = data.models
           .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
           .map(m => m.name.replace(/^models\//, ''))
-          .filter(m => 
-            !m.includes('embedding') && 
-            !m.includes('aqa') && 
-            !m.includes('imagen') && 
+          .filter(m =>
+            m.startsWith('gemini-') &&
+            !m.includes('embedding') &&
+            !m.includes('aqa') &&
+            !m.includes('imagen') &&
             !m.includes('bison') &&
             !m.includes('tts') &&
             !m.includes('audio') &&
             !m.includes('speech') &&
             !m.includes('realtime') &&
-            !m.includes('live')
+            !m.includes('live') &&
+            !m.includes('robotics') &&
+            !m.includes('computer-use') &&
+            !m.includes('deep-research') &&
+            !m.includes('nano')
           );
 
-        // Rank vision-capable models: high-speed Flash Lite first (least congested, no high-demand errors)
+        // Rank vision-capable models: balance speed AND high OCR accuracy (full Flash first, Pro backup, Lite last)
         const score = (name) => {
-          if (name === 'gemini-2.0-flash-lite' || name.includes('2.0-flash-lite')) return 350;
-          if (name.includes('flash-lite')) return 340;
-          if (name === 'gemini-2.0-flash') return 300;
-          if (name === 'gemini-2.5-flash') return 295;
-          if (name.includes('2.0-flash')) return 290;
-          if (name.includes('2.5-flash')) return 285;
-          if (name.includes('flash') && !name.includes('preview')) return 280;
-          if (name.includes('flash')) return 220;
-          if (name.includes('pro')) return 150;
+          if (name === 'gemini-2.5-flash') return 420;
+          if (name === 'gemini-2.0-flash') return 400;
+          if (name === 'gemini-2.0-flash-001') return 390;
+          if (name.includes('2.5-flash') && !name.includes('lite') && !name.includes('preview')) return 385;
+          if (name.includes('2.0-flash') && !name.includes('lite') && !name.includes('preview')) return 375;
+          if (name.includes('3.') && name.includes('flash') && !name.includes('lite') && !name.includes('preview')) return 365;
+          if (name.includes('flash') && !name.includes('lite') && !name.includes('preview')) return 350;
+          if (name.includes('flash') && !name.includes('lite')) return 310;
+          if (name === 'gemini-2.5-pro') return 260;
+          if (name.includes('pro') && !name.includes('preview')) return 240;
+          if (name.includes('2.5-flash-lite')) return 180;
+          if (name.includes('2.0-flash-lite')) return 160;
+          if (name.includes('flash-lite')) return 150;
           return 50;
         };
 
         const ranked = available.sort((a, b) => score(b) - score(a));
 
         if (ranked.length > 0) {
-          console.log(`📡 Dynamically discovered ${ranked.length} Gemini models for user key:`, ranked.slice(0, 5).join(', '));
+          console.log(`📡 Dynamically discovered ${ranked.length} Gemini models for user key:`, ranked.slice(0, 6).join(', '));
           cachedGeminiModels = ranked;
           cachedGeminiModelsKey = trimmedKey;
           cachedGeminiModelsTime = Date.now();
@@ -936,17 +962,19 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
     : 'image/jpeg';
 
   const dbModel = getPersistedWorkingModel();
-  const topPriority = preferredModel || lastWorkingGeminiModel || dbModel;
+  const safePreferred = preferredModel && !String(preferredModel).includes('lite') ? preferredModel : null;
+  const safeLastWorking = lastWorkingGeminiModel && !String(lastWorkingGeminiModel).includes('lite') ? lastWorkingGeminiModel : null;
+  const topPriority = safePreferred || safeLastWorking || dbModel;
 
   // Dynamically discover all active models for this user's API Key from Google
   const liveModels = await getGeminiCandidateModels(apiKey);
   const defaultModels = [
-    'gemini-2.0-flash-lite',
-    'gemini-2.0-flash',
     'gemini-2.5-flash',
+    'gemini-2.0-flash',
     'gemini-2.0-flash-001',
+    'gemini-2.5-pro',
     'gemini-2.5-flash-lite',
-    'gemini-1.5-flash-8b',
+    'gemini-2.0-flash-lite',
     'gemini-1.5-flash',
     'gemini-1.5-pro'
   ];
@@ -960,6 +988,7 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
     }
   }
 
+  const systemPrompt = buildVisionSystemPrompt();
   let lastError = null;
   const startedAt = Date.now();
 
@@ -967,6 +996,7 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
     if (Date.now() - startedAt > 60000) break;
     const plain = String(model).endsWith('#plain');
     const modelId = plain ? String(model).slice(0, -6) : model;
+    const isLite = modelId.includes('lite');
     const abort = new AbortController();
     // Allow up to 25s for dense multi-table flyers to return complete JSON
     const abortTimer = setTimeout(() => abort.abort(), 25000);
@@ -976,16 +1006,16 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
 
       const genConfig = {
         responseMimeType: 'application/json',
-        temperature: 0.1,
+        temperature: 0,
         maxOutputTokens: 8192
       };
 
-      // Turn off / minimize thinking tokens to ensure sub-2-second OCR response
+      // Use light reasoning budget on full 2.5/3.x Flash models so dense tables & dates stay razor-accurate while staying fast (~2-4s)
       if (!plain) {
         if (modelId.includes('2.5')) {
-          genConfig.thinkingConfig = { thinkingBudget: 0 };
+          genConfig.thinkingConfig = { thinkingBudget: isLite ? 0 : 512 };
         } else if (modelId.includes('3.') || modelId.includes('thinking')) {
-          genConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+          genConfig.thinkingConfig = { thinkingLevel: isLite ? 'MINIMAL' : 'LOW' };
         }
       }
 
@@ -999,8 +1029,8 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
           contents: [
             {
               parts: [
-                { text: VISION_SYSTEM_PROMPT },
-                { text: 'Extract all flight rates from this airline flyer image across ALL sectors and dates. Return structured JSON matching the schema.' },
+                { text: systemPrompt },
+                { text: 'Extract all flight rates from this airline flyer image across ALL sectors, airlines, and dates. Return structured JSON matching the schema.' },
                 {
                   inlineData: {
                     mimeType: mimeType,
@@ -1021,8 +1051,8 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
         const msg = errJson?.error?.message || `Gemini API Error (${response.status}): ${errText}`;
         lastError = new Error(msg);
         if (isGeminiCapacityError(response.status, msg)) {
-          console.warn(`⚠️ Model ${modelId} experiencing high demand, pausing 800ms before trying next candidate...`);
-          await new Promise(r => setTimeout(r, 800));
+          console.warn(`⚠️ Model ${modelId} experiencing high demand, pausing 500ms before trying next candidate...`);
+          await new Promise(r => setTimeout(r, 500));
         }
         queueSuggestedModel(models, model, msg);
         const queuePlain = /thinking/i.test(msg) && !plain && !models.includes(`${modelId}#plain`);
@@ -1051,8 +1081,10 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
       }
 
       console.log(`✅ Successfully extracted ${records.length} records using Gemini model: ${model}`);
-      lastWorkingGeminiModel = model; // In-memory cache
-      setPersistedWorkingModel(model); // SQLite persistent storage across server restarts
+      if (!isLite) {
+        lastWorkingGeminiModel = model; // In-memory cache (high-accuracy models only)
+        setPersistedWorkingModel(model); // SQLite persistent storage across server restarts
+      }
 
       return {
         success: true,
