@@ -221,16 +221,16 @@ export default function ImageOcrUploader({
 
   const compressImageForScan = (file) => {
     return new Promise((resolve) => {
-      // Send compact images (< 650 KB) untouched to preserve razor-sharp text & skip canvas re-encoding delay
-      if (file && file.size > 0 && file.size <= 650 * 1024 && (file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/webp')) {
+      // Send already-tiny files (< 220 KB) untouched to skip canvas encoding delay
+      if (file && file.size > 0 && file.size <= 220 * 1024 && (file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/webp')) {
         fileToBase64(file).then(resolve).catch(() => resolve(''));
         return;
       }
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
-        // Keep resolution up to 2048px and 0.90 quality so small digits & table cells remain crystal clear
-        const maxDim = 2048;
+        // Sweet spot for speed + sharp OCR: up to 1650px max side, 0.86 high-clarity JPEG (~120-220 KB)
+        const maxDim = 1650;
         const maxSide = Math.max(img.width, img.height);
         const scale = maxSide > maxDim ? maxDim / maxSide : 1;
         const canvas = document.createElement('canvas');
@@ -241,7 +241,7 @@ export default function ImageOcrUploader({
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         URL.revokeObjectURL(url);
-        resolve(canvas.toDataURL('image/jpeg', 0.90));
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
@@ -273,10 +273,11 @@ export default function ImageOcrUploader({
       if (!effectiveKey) {
         throw new Error('KEY_REQUIRED_GEMINI');
       }
-      let preferredModel = localStorage.getItem('travelx_last_working_gemini_model') || null;
-      // Never lock browser cache onto low-accuracy -lite or obsolete 3.8 models
-      if (preferredModel && (preferredModel.includes('lite') || preferredModel.includes('3.8'))) {
-        localStorage.removeItem('travelx_last_working_gemini_model');
+      localStorage.removeItem('travelx_last_working_gemini_model');
+      let preferredModel = localStorage.getItem('travelx_gemini_model_v2') || null;
+      // Never lock browser cache onto low-accuracy -lite or slow -pro models
+      if (preferredModel && (preferredModel.includes('lite') || preferredModel.includes('pro') || preferredModel.includes('3.8'))) {
+        localStorage.removeItem('travelx_gemini_model_v2');
         preferredModel = null;
       }
       const base64Data = await compressImageForScan(file);
@@ -292,8 +293,8 @@ export default function ImageOcrUploader({
         });
         if (geminiResult?.success && Array.isArray(geminiResult.records) && geminiResult.records.length > 0) {
           const cleanModel = String(geminiResult.model || '').replace(/#plain$/, '');
-          if (cleanModel && !cleanModel.includes('lite')) {
-            localStorage.setItem('travelx_last_working_gemini_model', cleanModel);
+          if (cleanModel && !cleanModel.includes('lite') && !cleanModel.includes('pro')) {
+            localStorage.setItem('travelx_gemini_model_v2', cleanModel);
           }
           return geminiResult;
         }
@@ -449,7 +450,8 @@ export default function ImageOcrUploader({
           updateFlyerStatusInUI(task.flyerId, 'done', tagged.length);
           publishCombinedRecords(false); // Live stream into table immediately!
 
-          const modelLabel = result.model ? ` (${result.model})` : '';
+          const timeNote = result.durationMs ? ` • ${(result.durationMs / 1000).toFixed(1)}s` : '';
+          const modelLabel = result.model ? ` (${result.model}${timeNote})` : '';
           setStatus({
             type: result.usedOfflineFallback ? 'info' : 'success',
             text: result.usedOfflineFallback
@@ -581,8 +583,8 @@ export default function ImageOcrUploader({
       });
     }
 
-    // Spawn workers up to concurrency 2
-    const maxConcurrency = 2;
+    // Spawn workers up to concurrency 3 for faster batch scanning
+    const maxConcurrency = 3;
     while (activeWorkersRef.current < maxConcurrency && queueRef.current.length > 0) {
       activeWorkersRef.current += 1;
       runWorkerLoop();

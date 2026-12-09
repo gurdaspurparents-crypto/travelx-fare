@@ -799,11 +799,11 @@ function getPersistedWorkingModel() {
   try {
     const database = getDb();
     if (!database) return null;
-    const row = database.prepare("SELECT value FROM app_settings WHERE key = 'last_working_gemini_model'").get();
+    const row = database.prepare("SELECT value FROM app_settings WHERE key = 'last_working_gemini_model_v2'").get();
     if (row && row.value && typeof row.value === 'string' && row.value.trim()) {
       const val = row.value.trim();
-      // Never lock onto low-accuracy -lite models across sessions
-      if (val.startsWith('gemini-') && !val.includes('lite')) {
+      // Never lock onto low-accuracy -lite or slow -pro models across sessions
+      if (val.startsWith('gemini-') && !val.includes('lite') && !val.includes('pro')) {
         return val;
       }
     }
@@ -815,13 +815,13 @@ function setPersistedWorkingModel(model) {
   if (!model) return;
   try {
     const clean = String(model).replace(/#plain$/, '').trim();
-    // Only persist high-accuracy standard/pro models as preferred topPriority
-    if (clean.includes('lite')) return;
+    // Only persist high-accuracy, fast Flash models as preferred topPriority
+    if (clean.includes('lite') || clean.includes('pro')) return;
     const database = getDb();
     if (!database) return;
     database.prepare(`
       INSERT INTO app_settings (key, value, updated_at) 
-      VALUES ('last_working_gemini_model', ?, datetime('now', 'localtime'))
+      VALUES ('last_working_gemini_model_v2', ?, datetime('now', 'localtime'))
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(clean);
   } catch (_) {}
@@ -833,23 +833,23 @@ let cachedGeminiModelsKey = '';
 let cachedGeminiModelsTime = 0;
 let lastWorkingGeminiModel = null;
 
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-2.0-flash',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash-001',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash-lite',
+  'gemini-1.5-flash',
+  'gemini-2.5-pro'
+];
+
 /**
- * Dynamically find the best active Gemini model for the user's API Key
- * Prioritizes high-accuracy Flash models (2.5-flash, 2.0-flash) and keeps -lite strictly as capacity fallback.
+ * Dynamically find the best active Gemini model for the user's API Key.
+ * Prioritizes full gemini-2.0-flash (fast ~1.5-2.5s + high accuracy) and gemini-2.5-flash,
+ * keeping -lite and -pro as fallbacks so scans stay both accurate and fast.
  */
 async function getGeminiCandidateModels(apiKey) {
-  const fallbackModels = [
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-001',
-    'gemini-2.5-pro',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash-lite',
-    'gemini-1.5-flash',
-    'gemini-1.5-pro'
-  ];
-
-  if (!apiKey) return fallbackModels;
+  if (!apiKey) return DEFAULT_GEMINI_MODELS;
 
   const trimmedKey = apiKey.trim();
   // Return cached models if available (cache valid for 1 hour to prevent redundant API calls per flyer)
@@ -859,7 +859,7 @@ async function getGeminiCandidateModels(apiKey) {
 
   try {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 6000);
+    const timer = setTimeout(() => abort.abort(), 3500);
     const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${trimmedKey}`, {
       signal: abort.signal
     });
@@ -888,21 +888,21 @@ async function getGeminiCandidateModels(apiKey) {
             !m.includes('nano')
           );
 
-        // Rank vision-capable models: balance speed AND high OCR accuracy (full Flash first, Pro backup, Lite last)
+        // Rank vision-capable models: fastest high-accuracy Flash first (2.0-flash, 2.5-flash), Lite before slow Pro
         const score = (name) => {
+          if (name === 'gemini-2.0-flash') return 440;
           if (name === 'gemini-2.5-flash') return 420;
-          if (name === 'gemini-2.0-flash') return 400;
-          if (name === 'gemini-2.0-flash-001') return 390;
+          if (name === 'gemini-2.0-flash-001') return 405;
+          if (name.includes('2.0-flash') && !name.includes('lite') && !name.includes('preview')) return 395;
           if (name.includes('2.5-flash') && !name.includes('lite') && !name.includes('preview')) return 385;
-          if (name.includes('2.0-flash') && !name.includes('lite') && !name.includes('preview')) return 375;
           if (name.includes('3.') && name.includes('flash') && !name.includes('lite') && !name.includes('preview')) return 365;
           if (name.includes('flash') && !name.includes('lite') && !name.includes('preview')) return 350;
           if (name.includes('flash') && !name.includes('lite')) return 310;
-          if (name === 'gemini-2.5-pro') return 260;
-          if (name.includes('pro') && !name.includes('preview')) return 240;
-          if (name.includes('2.5-flash-lite')) return 180;
-          if (name.includes('2.0-flash-lite')) return 160;
-          if (name.includes('flash-lite')) return 150;
+          if (name.includes('2.5-flash-lite')) return 220;
+          if (name.includes('2.0-flash-lite')) return 190;
+          if (name.includes('flash-lite')) return 170;
+          if (name === 'gemini-2.5-pro') return 140;
+          if (name.includes('pro') && !name.includes('preview')) return 120;
           return 50;
         };
 
@@ -922,10 +922,10 @@ async function getGeminiCandidateModels(apiKey) {
   }
 
   // Cache fallback models so next flyers do not block on network retry
-  cachedGeminiModels = fallbackModels;
+  cachedGeminiModels = DEFAULT_GEMINI_MODELS;
   cachedGeminiModelsKey = trimmedKey;
   cachedGeminiModelsTime = Date.now();
-  return fallbackModels;
+  return DEFAULT_GEMINI_MODELS;
 }
 
 function isGeminiCapacityError(status, message) {
@@ -956,30 +956,21 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
     throw new Error('Google Gemini API Key is required. Please enter your Gemini API Key in the settings.');
   }
 
+  const trimmedKey = apiKey.trim();
   const pureBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
   const mimeType = imageBase64.includes('data:') 
     ? imageBase64.slice(5, imageBase64.indexOf(';'))
     : 'image/jpeg';
 
   const dbModel = getPersistedWorkingModel();
-  const safePreferred = preferredModel && !String(preferredModel).includes('lite') ? preferredModel : null;
-  const safeLastWorking = lastWorkingGeminiModel && !String(lastWorkingGeminiModel).includes('lite') ? lastWorkingGeminiModel : null;
+  const safePreferred = preferredModel && !String(preferredModel).includes('lite') && !String(preferredModel).includes('pro') ? preferredModel : null;
+  const safeLastWorking = lastWorkingGeminiModel && !String(lastWorkingGeminiModel).includes('lite') && !String(lastWorkingGeminiModel).includes('pro') ? lastWorkingGeminiModel : null;
   const topPriority = safePreferred || safeLastWorking || dbModel;
 
-  // Dynamically discover all active models for this user's API Key from Google
-  const liveModels = await getGeminiCandidateModels(apiKey);
-  const defaultModels = [
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-001',
-    'gemini-2.5-pro',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash-lite',
-    'gemini-1.5-flash',
-    'gemini-1.5-pro'
-  ];
-
-  let models = (liveModels && liveModels.length > 0) ? [...liveModels] : [...defaultModels];
+  // Use cached live models immediately (0ms) or warm up cache in background without blocking first scan!
+  const cacheFresh = cachedGeminiModels && cachedGeminiModelsKey === trimmedKey && (Date.now() - cachedGeminiModelsTime < 3600000);
+  const bgDiscoveryPromise = cacheFresh ? null : getGeminiCandidateModels(trimmedKey);
+  let models = cacheFresh ? [...cachedGeminiModels] : [...DEFAULT_GEMINI_MODELS];
 
   if (topPriority) {
     const cleanPriority = String(topPriority).replace(/#plain$/, '');
@@ -991,18 +982,21 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
   const systemPrompt = buildVisionSystemPrompt();
   let lastError = null;
   const startedAt = Date.now();
+  let mergedDiscovery = cacheFresh;
 
-  for (const model of models) {
-    if (Date.now() - startedAt > 60000) break;
+  for (let idx = 0; idx < models.length; idx++) {
+    const model = models[idx];
+    if (Date.now() - startedAt > 45000) break;
     const plain = String(model).endsWith('#plain');
     const modelId = plain ? String(model).slice(0, -6) : model;
     const isLite = modelId.includes('lite');
+    const isPro = modelId.includes('pro');
     const abort = new AbortController();
-    // Allow up to 25s for dense multi-table flyers to return complete JSON
-    const abortTimer = setTimeout(() => abort.abort(), 25000);
+    // Fast fail-over: 14s max for Flash models, 22s for Pro
+    const abortTimer = setTimeout(() => abort.abort(), isPro ? 22000 : 14000);
     try {
       console.log(`🚀 Scanning flyer with Gemini model: ${modelId}...`);
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${apiKey.trim()}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${trimmedKey}`;
 
       const genConfig = {
         responseMimeType: 'application/json',
@@ -1010,12 +1004,12 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
         maxOutputTokens: 8192
       };
 
-      // Use light reasoning budget on full 2.5/3.x Flash models so dense tables & dates stay razor-accurate while staying fast (~2-4s)
+      // Minimal thinking (128) on 2.5-flash gives fast ~2-3.5s speed with table verification; 2.0-flash runs natively in ~1.5-2.5s
       if (!plain) {
         if (modelId.includes('2.5')) {
-          genConfig.thinkingConfig = { thinkingBudget: isLite ? 0 : 512 };
+          genConfig.thinkingConfig = { thinkingBudget: isLite ? 0 : 128 };
         } else if (modelId.includes('3.') || modelId.includes('thinking')) {
-          genConfig.thinkingConfig = { thinkingLevel: isLite ? 'MINIMAL' : 'LOW' };
+          genConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
         }
       }
 
@@ -1051,16 +1045,24 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
         const msg = errJson?.error?.message || `Gemini API Error (${response.status}): ${errText}`;
         lastError = new Error(msg);
         if (isGeminiCapacityError(response.status, msg)) {
-          console.warn(`⚠️ Model ${modelId} experiencing high demand, pausing 500ms before trying next candidate...`);
-          await new Promise(r => setTimeout(r, 500));
+          console.warn(`⚠️ Model ${modelId} experiencing high demand, switching fast...`);
+          await new Promise(r => setTimeout(r, 150));
         }
         queueSuggestedModel(models, model, msg);
         const queuePlain = /thinking/i.test(msg) && !plain && !models.includes(`${modelId}#plain`);
         if (queuePlain) {
           models.splice(models.indexOf(model) + 1, 0, `${modelId}#plain`);
         }
+        if (!mergedDiscovery && bgDiscoveryPromise) {
+          mergedDiscovery = true;
+          try {
+            const live = await bgDiscoveryPromise;
+            for (const lm of live) {
+              if (!models.includes(lm)) models.push(lm);
+            }
+          } catch (_) {}
+        }
         console.warn(`❌ Model ${modelId} returned (${response.status}): ${msg}`);
-        console.log(`🔄 Switching to next Gemini candidate model...`);
         continue;
       }
 
@@ -1080,9 +1082,10 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
         continue;
       }
 
-      console.log(`✅ Successfully extracted ${records.length} records using Gemini model: ${model}`);
-      if (!isLite) {
-        lastWorkingGeminiModel = model; // In-memory cache (high-accuracy models only)
+      const durationMs = Date.now() - startedAt;
+      console.log(`✅ Successfully extracted ${records.length} records using Gemini model: ${model} in ${durationMs}ms`);
+      if (!isLite && !isPro) {
+        lastWorkingGeminiModel = model; // In-memory cache (fast high-accuracy Flash models only)
         setPersistedWorkingModel(model); // SQLite persistent storage across server restarts
       }
 
@@ -1090,6 +1093,7 @@ async function parseImageWithGemini(imageBase64, apiKey, defaults = {}, preferre
         success: true,
         provider: 'gemini',
         model,
+        durationMs,
         records,
         count: records.length,
         rawText
